@@ -23,7 +23,7 @@
 use axum::{
     Json,
     extract::Path,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use common::meta::http::HttpResponse as MetaHttpResponse;
@@ -52,6 +52,15 @@ fn map_err(ctx: &str, e: anyhow::Error) -> Response {
     MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), msg).into_response()
 }
 
+/// The OSS refusal of the licensed notice and domain writes, given before the body is read.
+#[cfg(not(feature = "enterprise"))]
+fn licensed_only(ctx: &str) -> Response {
+    map_err(
+        ctx,
+        openobserve_core::status_pages::enterprise_required::<()>().unwrap_err(),
+    )
+}
+
 #[utoipa::path(
     get,
     path = "/{org_id}/status_pages",
@@ -71,8 +80,22 @@ fn map_err(ctx: &str, e: anyhow::Error) -> Response {
         ("x-o2-mcp" = json!({"enabled": false}))
     )
 )]
-pub async fn list_pages(Path(org_id): Path<String>) -> Response {
-    match openobserve_core::status_pages::list_pages_view(&org_id).await {
+pub async fn list_pages(Path(org_id): Path<String>, headers: HeaderMap) -> Response {
+    let Some(user_id) = user_id_of(&headers) else {
+        return MetaHttpResponse::bad_request("invalid user_id header");
+    };
+    let permitted = match openobserve_api_common::auth::validator::list_objects_for_user(
+        &org_id,
+        user_id,
+        "GET",
+        "status_page",
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => return MetaHttpResponse::forbidden(e.to_string()),
+    };
+    match openobserve_core::status_pages::list_pages_view(&org_id, permitted.as_deref()).await {
         Ok(resp) => MetaHttpResponse::json(resp),
         Err(e) => map_err("list_pages", e),
     }
@@ -387,14 +410,23 @@ pub async fn list_page_notices(Path((org_id, id)): Path<(String, String)>) -> Re
 pub async fn create_notice(
     Path((org_id, id)): Path<(String, String)>,
     Headers(user): Headers<UserEmail>,
-    Json(body): Json<CreateNoticeRequest>,
+    #[cfg(feature = "enterprise")] Json(body): Json<CreateNoticeRequest>,
 ) -> Response {
-    match openobserve_core::status_pages::create_notice(&org_id, &id, body, &user.user_id).await {
-        Ok(notice) => {
-            audit(&org_id, &user.user_id, "create_notice", Some(&notice.id)).await;
-            MetaHttpResponse::json(notice)
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let _ = (org_id, id, user);
+        licensed_only("create_notice")
+    }
+    #[cfg(feature = "enterprise")]
+    {
+        match openobserve_core::status_pages::create_notice(&org_id, &id, body, &user.user_id).await
+        {
+            Ok(notice) => {
+                audit(&org_id, &user.user_id, "create_notice", Some(&notice.id)).await;
+                MetaHttpResponse::json(notice)
+            }
+            Err(e) => map_err("create_notice", e),
         }
-        Err(e) => map_err("create_notice", e),
     }
 }
 
@@ -422,14 +454,22 @@ pub async fn create_notice(
 pub async fn update_notice(
     Path((org_id, nid)): Path<(String, String)>,
     Headers(user): Headers<UserEmail>,
-    Json(body): Json<UpdateNoticeRequest>,
+    #[cfg(feature = "enterprise")] Json(body): Json<UpdateNoticeRequest>,
 ) -> Response {
-    match openobserve_core::status_pages::update_notice(&org_id, &nid, body).await {
-        Ok(notice) => {
-            audit(&org_id, &user.user_id, "update_notice", Some(&nid)).await;
-            MetaHttpResponse::json(notice)
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let _ = (org_id, nid, user);
+        licensed_only("update_notice")
+    }
+    #[cfg(feature = "enterprise")]
+    {
+        match openobserve_core::status_pages::update_notice(&org_id, &nid, body).await {
+            Ok(notice) => {
+                audit(&org_id, &user.user_id, "update_notice", Some(&nid)).await;
+                MetaHttpResponse::json(notice)
+            }
+            Err(e) => map_err("update_notice", e),
         }
-        Err(e) => map_err("update_notice", e),
     }
 }
 
@@ -518,16 +558,24 @@ pub async fn list_notice_updates(Path((org_id, nid)): Path<(String, String)>) ->
 pub async fn add_notice_update(
     Path((org_id, nid)): Path<(String, String)>,
     Headers(user): Headers<UserEmail>,
-    Json(body): Json<NoticeUpdateRequest>,
+    #[cfg(feature = "enterprise")] Json(body): Json<NoticeUpdateRequest>,
 ) -> Response {
-    match openobserve_core::status_pages::add_notice_update(&org_id, &nid, body, &user.user_id)
-        .await
+    #[cfg(not(feature = "enterprise"))]
     {
-        Ok(()) => {
-            audit(&org_id, &user.user_id, "notice_update", Some(&nid)).await;
-            MetaHttpResponse::ok("posted")
+        let _ = (org_id, nid, user);
+        licensed_only("add_notice_update")
+    }
+    #[cfg(feature = "enterprise")]
+    {
+        match openobserve_core::status_pages::add_notice_update(&org_id, &nid, body, &user.user_id)
+            .await
+        {
+            Ok(()) => {
+                audit(&org_id, &user.user_id, "notice_update", Some(&nid)).await;
+                MetaHttpResponse::ok("posted")
+            }
+            Err(e) => map_err("add_notice_update", e),
         }
-        Err(e) => map_err("add_notice_update", e),
     }
 }
 
@@ -557,22 +605,30 @@ pub async fn add_notice_update(
 pub async fn mark_false_positive(
     Path((org_id, nid)): Path<(String, String)>,
     Headers(user): Headers<UserEmail>,
-    Json(body): Json<MarkFalsePositiveRequest>,
+    #[cfg(feature = "enterprise")] Json(body): Json<MarkFalsePositiveRequest>,
 ) -> Response {
-    match openobserve_core::status_pages::mark_false_positive(
-        &org_id,
-        &nid,
-        body.snooze_hours,
-        &body.reason,
-        &user.user_id,
-    )
-    .await
+    #[cfg(not(feature = "enterprise"))]
     {
-        Ok(()) => {
-            audit(&org_id, &user.user_id, "mark_false_positive", Some(&nid)).await;
-            MetaHttpResponse::ok("marked")
+        let _ = (org_id, nid, user);
+        licensed_only("mark_false_positive")
+    }
+    #[cfg(feature = "enterprise")]
+    {
+        match openobserve_core::status_pages::mark_false_positive(
+            &org_id,
+            &nid,
+            body.snooze_hours,
+            &body.reason,
+            &user.user_id,
+        )
+        .await
+        {
+            Ok(()) => {
+                audit(&org_id, &user.user_id, "mark_false_positive", Some(&nid)).await;
+                MetaHttpResponse::ok("marked")
+            }
+            Err(e) => map_err("mark_false_positive", e),
         }
-        Err(e) => map_err("mark_false_positive", e),
     }
 }
 
@@ -662,14 +718,22 @@ pub async fn list_domains(Path((org_id, id)): Path<(String, String)>) -> Respons
 pub async fn create_domain(
     Path((org_id, id)): Path<(String, String)>,
     Headers(user): Headers<UserEmail>,
-    Json(body): Json<CreateDomainRequest>,
+    #[cfg(feature = "enterprise")] Json(body): Json<CreateDomainRequest>,
 ) -> Response {
-    match openobserve_core::status_pages::create_domain(&org_id, &id, body).await {
-        Ok(resp) => {
-            audit(&org_id, &user.user_id, "create_domain", Some(&resp.id)).await;
-            MetaHttpResponse::json(resp)
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let _ = (org_id, id, user);
+        licensed_only("create_domain")
+    }
+    #[cfg(feature = "enterprise")]
+    {
+        match openobserve_core::status_pages::create_domain(&org_id, &id, body).await {
+            Ok(resp) => {
+                audit(&org_id, &user.user_id, "create_domain", Some(&resp.id)).await;
+                MetaHttpResponse::json(resp)
+            }
+            Err(e) => map_err("create_domain", e),
         }
-        Err(e) => map_err("create_domain", e),
     }
 }
 
@@ -775,5 +839,61 @@ async fn audit(org_id: &str, actor: &str, action: &str, notice_id: Option<&str>)
         openobserve_core::status_pages::write_audit(org_id, actor, action, notice_id).await
     {
         tracing::error!("[status_pages] audit write failed for {action}: {e}");
+    }
+}
+
+/// The middleware writes `user_id` as raw bytes, which `Headers<UserEmail>` drops when non-ASCII.
+/// Read it exactly: the route check ran against that identity, so the list must too.
+fn user_id_of(headers: &HeaderMap) -> Option<&str> {
+    std::str::from_utf8(headers.get("user_id")?.as_bytes()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderValue, Request};
+
+    use super::*;
+
+    fn parts_with_user_id(user_id: &str) -> axum::http::request::Parts {
+        // The same write `auth_middleware` makes.
+        let value = HeaderValue::from_str(user_id).unwrap();
+        let request = Request::builder()
+            .header("user_id", value)
+            .body(())
+            .unwrap();
+        request.into_parts().0
+    }
+
+    #[test]
+    fn the_listing_user_is_read_whatever_the_address_holds() {
+        for user_id in [
+            "root@example.com",
+            "jos\u{e9}@example.com",
+            "\u{5f20}\u{4f1f}@example.cn",
+        ] {
+            let parts = parts_with_user_id(user_id);
+            assert_eq!(user_id_of(&parts.headers), Some(user_id));
+        }
+        assert_eq!(user_id_of(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn the_listing_user_is_refused_when_the_header_is_not_utf8() {
+        let mut headers = HeaderMap::new();
+        headers.insert("user_id", HeaderValue::from_bytes(b"root\xff").unwrap());
+        assert_eq!(user_id_of(&headers), None);
+    }
+
+    #[test]
+    fn the_listing_user_keeps_the_exact_identity_the_route_checked() {
+        // A different account from `root@example.com`, whose id starts with U+00A0.
+        for user_id in [
+            "\u{a0}root@example.com",
+            "root@example.com ",
+            " root@example.com",
+        ] {
+            let parts = parts_with_user_id(user_id);
+            assert_eq!(user_id_of(&parts.headers), Some(user_id));
+        }
     }
 }

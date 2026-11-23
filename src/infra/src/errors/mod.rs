@@ -142,8 +142,24 @@ pub enum QueueError {
 /// Admission refusals that callers map to a status of their own instead of a generic 4xx/5xx.
 #[derive(ThisError, Debug)]
 pub enum IngestionError {
-    #[error("Organization [{0}] is deleted")]
-    OrgBlocked(String),
+    #[error("Organization [{0}] is {1}")]
+    OrgBlocked(String, OrgBlockKind),
+}
+
+/// Why every gate refuses the org; callers map both kinds alike, only the text differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrgBlockKind {
+    Blocked,
+    Deleted,
+}
+
+impl std::fmt::Display for OrgBlockKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Blocked => "blocked",
+            Self::Deleted => "deleted",
+        })
+    }
 }
 
 #[derive(ThisError, Debug)]
@@ -240,9 +256,11 @@ pub enum TemplateError {
     ConvertingId(String),
 }
 
-#[derive(ThisError, Debug)]
+#[derive(ThisError, Debug, Clone)]
 pub enum ErrorCodes {
     ServerInternalError(String),
+    /// A transient server-side refusal, such as an overloaded node; carries the reason.
+    ServiceUnavailable(String),
     SearchSQLNotValid(String),
     SearchStreamNotFound(String),
     FullTextSearchFieldNotFound,
@@ -266,6 +284,12 @@ pub enum ErrorCodes {
     AiChatSessionBusy(String),
     /// The installed license does not entitle these features; carries the comma-joined keys.
     LicenseFeatureNotEntitled(String),
+}
+
+impl From<config::meta::search::QueryOutOfRange> for Error {
+    fn from(value: config::meta::search::QueryOutOfRange) -> Self {
+        Error::ErrorCode(ErrorCodes::InvalidParams(value.to_string()))
+    }
 }
 
 impl From<sea_orm::DbErr> for Error {
@@ -332,7 +356,7 @@ impl Error {
         match self {
             Error::ErrorCode(code) => code.http_status(),
             Error::ResourceError(_) => 503,
-            Error::Ingestion(IngestionError::OrgBlocked(_)) => 403,
+            Error::Ingestion(IngestionError::OrgBlocked(..)) => 403,
             // A JSON deserialization failure means the client sent a malformed
             // request body, so surface it as 400 rather than a 500 server error.
             _ => 400,
@@ -349,6 +373,7 @@ impl ErrorCodes {
             ErrorCodes::AiSessionOwnerUnavailable(_) | ErrorCodes::AiChatSessionBusy(_) => 409,
             ErrorCodes::LicenseFeatureNotEntitled(_) | ErrorCodes::SearchStreamProtected(_) => 403,
             ErrorCodes::ServerInternalError(_) | ErrorCodes::SearchParquetFileNotFound => 500,
+            ErrorCodes::ServiceUnavailable(_) => 503,
             ErrorCodes::InvalidParams(_)
             | ErrorCodes::SearchSQLExecuteError(_)
             | ErrorCodes::SearchFieldHasNoCompatibleDataType(_)
@@ -364,6 +389,7 @@ impl ErrorCodes {
     pub fn get_code(&self) -> u16 {
         match self {
             ErrorCodes::ServerInternalError(_) => 10001,
+            ErrorCodes::ServiceUnavailable(_) => 10002,
             ErrorCodes::SearchSQLNotValid(_) => 20001,
             ErrorCodes::SearchStreamNotFound(_) => 20002,
             ErrorCodes::FullTextSearchFieldNotFound => 20003,
@@ -387,6 +413,7 @@ impl ErrorCodes {
     pub fn get_message(&self) -> String {
         match self {
             ErrorCodes::ServerInternalError(_) => "Server Internal Error".to_string(),
+            ErrorCodes::ServiceUnavailable(_) => "Service unavailable".to_string(),
             ErrorCodes::SearchSQLNotValid(_) => "Search SQL not valid".to_string(),
             ErrorCodes::SearchStreamNotFound(stream) => {
                 format!("Search stream not found: {stream}")
@@ -435,6 +462,7 @@ impl ErrorCodes {
     pub fn get_inner_message(&self) -> String {
         match self {
             ErrorCodes::ServerInternalError(msg) => msg.to_owned(),
+            ErrorCodes::ServiceUnavailable(reason) => reason.to_owned(),
             ErrorCodes::SearchSQLNotValid(sql) => sql.to_owned(),
             ErrorCodes::SearchStreamNotFound(stream) => stream.to_owned(),
             ErrorCodes::FullTextSearchFieldNotFound => "".to_string(),
@@ -458,6 +486,7 @@ impl ErrorCodes {
     pub fn get_error_detail(&self) -> String {
         match self {
             ErrorCodes::ServerInternalError(msg) => msg.to_owned(),
+            ErrorCodes::ServiceUnavailable(reason) => reason.to_owned(),
             ErrorCodes::SearchSQLNotValid(sql) => sql.to_owned(),
             ErrorCodes::SearchStreamNotFound(_) => "".to_string(),
             ErrorCodes::FullTextSearchFieldNotFound => "".to_string(),
@@ -514,6 +543,7 @@ impl ErrorCodes {
         };
         match code {
             10001 => Ok(ErrorCodes::ServerInternalError(message)),
+            10002 => Ok(ErrorCodes::ServiceUnavailable(message)),
             20001 => Ok(ErrorCodes::SearchSQLNotValid(message)),
             20002 => Ok(ErrorCodes::SearchStreamNotFound(message)),
             20003 => Ok(ErrorCodes::FullTextSearchFieldNotFound),
@@ -826,10 +856,15 @@ mod tests {
     }
 
     #[test]
-    fn test_org_blocked_is_forbidden() {
-        let e = Error::from(IngestionError::OrgBlocked("t1".into()));
-        assert_eq!(e.http_status(), 403);
-        assert_eq!(e.to_string(), "Organization [t1] is deleted");
+    fn test_a_blocked_or_deleted_org_is_forbidden_and_named_by_its_kind() {
+        for (kind, text) in [
+            (OrgBlockKind::Blocked, "Organization [t1] is blocked"),
+            (OrgBlockKind::Deleted, "Organization [t1] is deleted"),
+        ] {
+            let e = Error::from(IngestionError::OrgBlocked("t1".into(), kind));
+            assert_eq!(e.http_status(), 403, "{kind}");
+            assert_eq!(e.to_string(), text);
+        }
     }
 
     #[derive(Debug)]

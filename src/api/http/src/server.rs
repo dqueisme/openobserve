@@ -31,6 +31,8 @@ pub async fn run(ui_routes: fn(&str) -> axum::Router) -> Result<(), anyhow::Erro
     o2_enterprise::enterprise::slack::insights::feed::register(
         openobserve_api_management::request::autoobserve::slack_feed::hooks(),
     );
+    #[cfg(feature = "enterprise")]
+    openobserve_api_management::request::autoobserve::fix_ports::install();
     let haddr = server_addr()?;
     log::info!(
         "Starting {} server at: {haddr}",
@@ -87,6 +89,9 @@ pub fn apply_common_middlewares(app: axum::Router) -> axum::Router {
         config::axum::middlewares::extract_real_ip,
     ))
     .layer(axum::Extension(ip_sources))
+    .layer(axum::middleware::from_fn(
+        crate::handler::http::router::middlewares::retry_after_middleware,
+    ))
 }
 
 /// Serve a router with the configured TLS and bounded graceful shutdown.

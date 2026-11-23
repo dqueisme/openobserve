@@ -1466,8 +1466,21 @@ pub async fn create<C: TransactionTrait>(
     conn: &C,
     org_id: &str,
     folder_id: &str,
+    alert: Alert,
+    overwrite: bool,
+) -> Result<Alert, AlertError> {
+    create_stamped(conn, org_id, folder_id, alert, overwrite, None).await
+}
+
+/// [`create`] that, given a stamp, keeps the alert's own id and starts its `updated_at` at the
+/// stamp, so the caller can tell its row from a later save.
+pub async fn create_stamped<C: TransactionTrait>(
+    conn: &C,
+    org_id: &str,
+    folder_id: &str,
     mut alert: Alert,
     overwrite: bool,
+    stamp: Option<infra::table::alerts::CreateStamp>,
 ) -> Result<Alert, AlertError> {
     if !table::folders::exists(org_id, folder_id, FolderType::Alerts).await? {
         if folder_id == DEFAULT_FOLDER {
@@ -1489,7 +1502,10 @@ pub async fn create<C: TransactionTrait>(
     )
     .await?;
 
-    let alert = db::alerts::alert::create(conn, org_id, folder_id, alert, overwrite).await?;
+    let use_given_id = overwrite || stamp.is_some();
+    let alert =
+        db::alerts::alert::create_stamped(conn, org_id, folder_id, alert, use_given_id, stamp)
+            .await?;
     slo_effect.apply().await;
 
     set_ownership(
@@ -1857,21 +1873,6 @@ fn readable_folder_grants(
     readable
 }
 
-/// Folder ids out of `afolder:` grants; `None` when one of them is the org-wide grant.
-#[cfg(any(feature = "enterprise", test))]
-fn listable_folder_ids(org_id: &str, objects: &[String]) -> Option<Vec<String>> {
-    if objects.contains(&format!("afolder:_all_{org_id}")) {
-        return None;
-    }
-    Some(
-        objects
-            .iter()
-            .filter_map(|object| object.strip_prefix("afolder:"))
-            .map(str::to_string)
-            .collect(),
-    )
-}
-
 /// Deletes an alert by its KSUID primary key, unconditionally.
 ///
 /// `pub(crate)` since S-16 PR 4, and that is the enforcement rather than a
@@ -1886,64 +1887,86 @@ pub(crate) async fn delete_by_id<C: ConnectionTrait>(
     org_id: &str,
     alert_id: Ksuid,
 ) -> Result<(), AlertError> {
+    delete_by_id_where(conn, org_id, alert_id, None)
+        .await
+        .map(|_| ())
+}
+
+/// With `written_us`, deletes only while the alert's `updated_at` holds it; false when it did not.
+async fn delete_by_id_where<C: ConnectionTrait>(
+    conn: &C,
+    org_id: &str,
+    alert_id: Ksuid,
+    written_us: Option<i64>,
+) -> Result<bool, AlertError> {
     if db::alerts::alert::get_by_id(conn, org_id, alert_id)
         .await?
         .is_none()
     {
-        return Ok(());
+        return Ok(false);
     };
 
     let alert_id_str = alert_id.to_string();
-    match db::alerts::alert::delete_by_id(conn, org_id, alert_id).await {
-        Ok(_) => {
-            remove_ownership(org_id, "alerts", Authz::new(&alert_id_str)).await;
-            let firing = crate::alerts::lifecycle::firing_rows(&alert_id_str).await;
-            let groups = infra::table::alert_states::list_groups(&alert_id_str)
-                .await
-                .unwrap_or_default();
-            crate::alerts::recovery::log_orphaned_episodes(
-                &alert_id_str,
-                &groups,
-                "deleted with its alert",
-            );
-            // Alert run state is owned by the alert's lifecycle (Part IV of
-            // alerts.md), so it goes when the alert does. Best-effort: a
-            // leftover state row must not fail the delete.
-            if let Err(e) = db::alerts::alert_states::delete_by_alert(&alert_id_str).await {
-                log::warn!("failed to delete alert state for {alert_id_str}: {e}");
-            }
-            if let Err(e) = infra::table::alert_acks::delete_by_alert(org_id, &alert_id_str).await {
-                log::warn!("failed to delete alert acks for {alert_id_str}: {e}");
-            }
-            let cleared = crate::alerts::lifecycle::deleted_clears(
-                &firing,
-                config::utils::time::now_micros(),
-                crate::alerts::lifecycle::ClearKind::AlertDeleted,
-            );
-            crate::alerts::lifecycle::on_all_cleared(org_id, &alert_id_str, &cleared).await;
-            // The availability ledger (S-16) is owned by the same lifecycle, so
-            // org deletion inherits it through `delete_org_alerts` with no
-            // dedicated cleanup step. Written straight to `infra`, unlike its
-            // neighbour above, because the other regions are already told by
-            // that call's `DeleteByAlert` message — which drops the ledger too.
-            // Best-effort for the same reason: a stranded interval is retention's
-            // problem, not a reason to fail the delete.
-            if let Err(e) = infra::table::alert_eval_intervals::delete_by_alert(&alert_id_str).await
-            {
-                log::warn!("failed to delete alert eval ledger for {alert_id_str}: {e}");
-            }
-            #[cfg(feature = "enterprise")]
-            if let Err(e) = crate::alerts::alert_calibration::dismissals::delete_for_alert(
-                org_id,
-                &alert_id_str,
-            )
-            .await
-            {
-                log::warn!("failed to delete alert calibration dismissals for {alert_id_str}: {e}");
-            }
-            Ok(())
+    match db::alerts::alert::delete_by_id_where(conn, org_id, alert_id, written_us).await {
+        Ok(false) => Ok(false),
+        Ok(true) => {
+            after_row_deleted(org_id, &alert_id_str).await;
+            Ok(true)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// The cleanup a deleted alert's row leaves behind; idempotent, so a retry after a crash finishes
+/// it.
+pub(crate) async fn forget_deleted(org_id: &str, alert_id: Ksuid) -> Result<(), AlertError> {
+    db::alerts::alert::forget_deleted(org_id, alert_id).await?;
+    after_row_deleted(org_id, &alert_id.to_string()).await;
+    Ok(())
+}
+
+async fn after_row_deleted(org_id: &str, alert_id_str: &str) {
+    let alert_id_str = alert_id_str.to_string();
+    remove_ownership(org_id, "alerts", Authz::new(&alert_id_str)).await;
+    let firing = crate::alerts::lifecycle::firing_rows(&alert_id_str).await;
+    let groups = infra::table::alert_states::list_groups(&alert_id_str)
+        .await
+        .unwrap_or_default();
+    crate::alerts::recovery::log_orphaned_episodes(
+        &alert_id_str,
+        &groups,
+        "deleted with its alert",
+    );
+    // Alert run state is owned by the alert's lifecycle (Part IV of
+    // alerts.md), so it goes when the alert does. Best-effort: a
+    // leftover state row must not fail the delete.
+    if let Err(e) = db::alerts::alert_states::delete_by_alert(&alert_id_str).await {
+        log::warn!("failed to delete alert state for {alert_id_str}: {e}");
+    }
+    if let Err(e) = infra::table::alert_acks::delete_by_alert(org_id, &alert_id_str).await {
+        log::warn!("failed to delete alert acks for {alert_id_str}: {e}");
+    }
+    let cleared = crate::alerts::lifecycle::deleted_clears(
+        &firing,
+        config::utils::time::now_micros(),
+        crate::alerts::lifecycle::ClearKind::AlertDeleted,
+    );
+    crate::alerts::lifecycle::on_all_cleared(org_id, &alert_id_str, &cleared).await;
+    // The availability ledger (S-16) is owned by the same lifecycle, so
+    // org deletion inherits it through `delete_org_alerts` with no
+    // dedicated cleanup step. Written straight to `infra`, unlike its
+    // neighbour above, because the other regions are already told by
+    // that call's `DeleteByAlert` message — which drops the ledger too.
+    // Best-effort for the same reason: a stranded interval is retention's
+    // problem, not a reason to fail the delete.
+    if let Err(e) = infra::table::alert_eval_intervals::delete_by_alert(&alert_id_str).await {
+        log::warn!("failed to delete alert eval ledger for {alert_id_str}: {e}");
+    }
+    #[cfg(feature = "enterprise")]
+    if let Err(e) =
+        crate::alerts::alert_calibration::dismissals::delete_for_alert(org_id, &alert_id_str).await
+    {
+        log::warn!("failed to delete alert calibration dismissals for {alert_id_str}: {e}");
     }
 }
 
@@ -1997,6 +2020,31 @@ pub async fn delete_by_id_user<C: ConnectionTrait>(
             return Err(refusal);
         }
         delete_by_id(conn, org_id, alert_id).await
+    }
+    .await;
+    finish_graph_locked(result, locker).await
+}
+
+/// [`delete_by_id_user`] that deletes only while the alert's `updated_at` holds `written_us`.
+pub async fn delete_by_id_user_where<C: ConnectionTrait>(
+    conn: &C,
+    org_id: &str,
+    alert_id: Ksuid,
+    written_us: i64,
+) -> Result<bool, AlertError> {
+    let locker = lock_composite_graph(org_id).await?;
+    let result = async {
+        ensure_alerts_not_referenced(conn, org_id, &[alert_id]).await?;
+        let dependents =
+            crate::slo::service::slos_sourced_from_alert(org_id, &alert_id.to_string())
+                .await
+                .map_err(|e| {
+                    AlertError::InfraError(infra::errors::Error::Message(e.to_string()))
+                })?;
+        if let Some(refusal) = delete_blocked_by(&dependents) {
+            return Err(refusal);
+        }
+        delete_by_id_where(conn, org_id, alert_id, Some(written_us)).await
     }
     .await;
     finish_graph_locked(result, locker).await
@@ -2492,9 +2540,9 @@ mod slo_source_guard_tests {
             ),
             (
                 "create",
-                "pub async fn create<C: TransactionTrait>(",
+                "pub async fn create_stamped<C: TransactionTrait>(",
                 "\n/// Moves the alerts into the specified destination folder.",
-                "db::alerts::alert::create(conn, org_id, folder_id, alert, overwrite)",
+                "db::alerts::alert::create_stamped(",
             ),
             (
                 "update",
@@ -3198,8 +3246,11 @@ impl AlertExt for Alert {
                     );
                     ctx.chart_png = if needs_png {
                         if chart_png.is_none() {
-                            chart_png =
-                                Some(chart::try_render_png(payload).map(std::sync::Arc::new));
+                            chart_png = Some(
+                                chart::try_render_png(payload)
+                                    .await
+                                    .map(std::sync::Arc::new),
+                            );
                         }
                         chart_png.clone().flatten()
                     } else {
@@ -4436,7 +4487,17 @@ async fn build_notification_context(
     } else {
         "".to_owned()
     };
-    let alert_url = if alert.query_condition.query_type == QueryType::PromQL {
+    let detail_url = alert_detail_url(&cfg, alert);
+    // A composite has no stream or query, so its only page is its own.
+    let qc = &alert.query_condition;
+    let opens_itself = alert.stream_name.is_empty()
+        && qc.query_type != QueryType::Slo
+        && qc.sql.is_none()
+        && qc.promql.is_none()
+        && qc.conditions.is_none();
+    let alert_url = if opens_itself {
+        String::new()
+    } else if alert.query_condition.query_type == QueryType::PromQL {
         if let Some(promql) = &alert.query_condition.promql {
             if alert.query_condition.promql_rule_mode {
                 alert_query = promql.clone();
@@ -4528,13 +4589,22 @@ async fn build_notification_context(
         )
     };
 
-    // Shorten the alert url
-    let alert_url = match short_url::shorten(&alert.org_id, &alert_url).await {
-        Ok(short_url) => short_url,
-        Err(e) => {
-            log::error!("Error shortening alert url: {e}");
-            alert_url
-        }
+    let (alert_url, alert_url_label, alert_detail_url, alert_detail_label) = if opens_itself {
+        (detail_url, "Open alert", String::new(), "")
+    } else {
+        let alert_url = match short_url::shorten(&alert.org_id, &alert_url).await {
+            Ok(short_url) => short_url,
+            Err(e) => {
+                log::error!("Error shortening alert url: {e}");
+                alert_url
+            }
+        };
+        let detail_label = if detail_url.is_empty() {
+            ""
+        } else {
+            "Open alert"
+        };
+        (alert_url, data_link_label(alert), detail_url, detail_label)
     };
 
     NotificationContext {
@@ -4590,6 +4660,9 @@ async fn build_notification_context(
         alert_start_time_millis: epoch_millis_or_na(alert_start_time),
         alert_end_time_millis: epoch_millis_or_na(alert_end_time),
         alert_url,
+        alert_url_label: alert_url_label.to_string(),
+        alert_detail_url,
+        alert_detail_label: alert_detail_label.to_string(),
         alert_trigger_time: evaluation_timestamp,
         alert_trigger_time_str: evaluation_timestamp_str,
         alert_description: alert.description.clone(),
@@ -4624,6 +4697,26 @@ async fn build_notification_context(
         chart_png: None,
         cluster_name: config::get_cluster_name(),
         ..Default::default()
+    }
+}
+
+fn alert_detail_url(cfg: &config::Config, alert: &Alert) -> String {
+    crate::alerts::notifications::context::alert_detail_url(
+        &cfg.common.web_url,
+        &cfg.common.base_uri,
+        &alert.org_id,
+        &alert.id.map(|id| id.to_string()).unwrap_or_default(),
+    )
+}
+
+/// The data button label, from the same branches that pick `alert_url`.
+fn data_link_label(alert: &Alert) -> &'static str {
+    match alert.query_condition.query_type {
+        QueryType::Slo => "Open SLO",
+        QueryType::PromQL => "View metrics",
+        _ if alert.stream_type == StreamType::Traces => "View traces",
+        _ if alert.stream_type == StreamType::Metrics => "View metrics",
+        _ => "View logs",
     }
 }
 
@@ -4793,10 +4886,9 @@ pub async fn listable_alert_folders(
     let folder_type = o2_openfga::meta::mapping::OFGA_MODELS
         .get("alert_folders")
         .map_or("afolder", |model| model.key);
-    let objects = db::authz::list_permitted_objects(org_id, user_id, "LIST", folder_type)
+    db::authz::listable_folders(org_id, user_id, folder_type)
         .await
-        .map_err(|err| AlertError::PermittedAlertsValidator(err.to_string()))?;
-    Ok(objects.and_then(|objects| listable_folder_ids(org_id, &objects)))
+        .map_err(|err| AlertError::PermittedAlertsValidator(err.to_string()))
 }
 
 #[cfg(not(feature = "enterprise"))]
@@ -5886,25 +5978,6 @@ mod folder_grant_tests {
         let all = strings(&["afolder:_all_o"]);
         let granted = readable_folder_grants("o", all.clone(), &all);
         assert!(granted.contains(&"alert:_all_o".to_string()));
-    }
-
-    #[test]
-    fn test_listable_folders_are_the_granted_folder_ids() {
-        let listable = listable_folder_ids("o", &strings(&["afolder:a", "afolder:b"]));
-        assert_eq!(listable, Some(strings(&["a", "b"])));
-    }
-
-    #[test]
-    fn test_org_wide_list_grant_leaves_folders_unrestricted() {
-        let listable = listable_folder_ids("o", &strings(&["afolder:a", "afolder:_all_o"]));
-        assert_eq!(listable, None);
-    }
-
-    #[test]
-    fn test_no_list_grant_lists_no_folder() {
-        assert_eq!(listable_folder_ids("o", &[]), Some(vec![]));
-        let other_org = listable_folder_ids("o", &strings(&["afolder:_all_other"]));
-        assert_eq!(other_org, Some(strings(&["_all_other"])));
     }
 
     #[test]
@@ -10473,6 +10546,69 @@ mod rule_notification_tests {
             let ctx = build_notification_context("org", &alert, &[], &[], options, None).await;
             assert_eq!(ctx.event, want);
         }
+    }
+
+    fn link_options() -> ProcessTemplateOptions {
+        ProcessTemplateOptions {
+            rows_end_time: 0,
+            start_time: None,
+            evaluation_timestamp: 0,
+            is_email: false,
+            level: None,
+            actual_value: None,
+            episode_id: None,
+            resolved: false,
+        }
+    }
+
+    #[test]
+    fn the_data_label_names_the_page_the_data_link_opens() {
+        let label = |query_type, stream_type| {
+            let mut alert = Alert::default();
+            alert.query_condition.query_type = query_type;
+            alert.stream_type = stream_type;
+            data_link_label(&alert)
+        };
+        assert_eq!(label(QueryType::SQL, StreamType::Logs), "View logs");
+        assert_eq!(label(QueryType::Custom, StreamType::Logs), "View logs");
+        assert_eq!(label(QueryType::SQL, StreamType::Metrics), "View metrics");
+        assert_eq!(
+            label(QueryType::PromQL, StreamType::Metrics),
+            "View metrics"
+        );
+        assert_eq!(label(QueryType::SQL, StreamType::Traces), "View traces");
+        assert_eq!(label(QueryType::Slo, StreamType::Logs), "Open SLO");
+    }
+
+    #[tokio::test]
+    async fn an_alert_gets_the_object_link_and_a_composite_opens_itself() {
+        use svix_ksuid::KsuidLike as _;
+        let id = svix_ksuid::Ksuid::new(None, None);
+        let mut alert = Alert::default();
+        alert.id = Some(id);
+        alert.org_id = "org".into();
+        alert.stream_name = "default".into();
+        alert.query_condition.sql = Some("SELECT * FROM \"default\"".into());
+        let cfg = get_config();
+        let want = crate::alerts::notifications::context::alert_detail_url(
+            &cfg.common.web_url,
+            &cfg.common.base_uri,
+            "org",
+            &id.to_string(),
+        );
+        let ctx = build_notification_context("org", &alert, &[], &[], link_options(), None).await;
+        assert_eq!(ctx.alert_url_label, "View logs");
+        assert_eq!(ctx.alert_detail_url, want);
+        assert_eq!(ctx.alert_detail_label.is_empty(), want.is_empty());
+
+        let mut composite = Alert::default();
+        composite.id = Some(id);
+        composite.org_id = "org".into();
+        let ctx =
+            build_notification_context("org", &composite, &[], &[], link_options(), None).await;
+        assert_eq!(ctx.alert_url, want, "no empty log search");
+        assert_eq!(ctx.alert_url_label, "Open alert");
+        assert!(ctx.alert_detail_url.is_empty());
     }
 
     #[tokio::test]

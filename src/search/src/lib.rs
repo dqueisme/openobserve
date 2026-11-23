@@ -24,14 +24,13 @@ pub mod tantivy;
 pub mod types;
 pub mod utils;
 
+pub use config::meta::search::CAPPED_RESULTS_MSG;
 use config::meta::{
     search::{Response, ScanStats},
     sql::OrderBy,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-
-pub const CAPPED_RESULTS_MSG: &str = "Warn: results are capped to meet default limit";
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema, Default)]
 pub struct CachedQueryResponse {
@@ -61,11 +60,6 @@ pub struct CacheQueryRequest {
     pub ts_column: String,
     pub histogram_interval: i64,
     pub is_descending: bool,
-    /// Flag indicating this is a histogram query with non-timestamp column ORDER BY.
-    /// When true, cache file timestamps must be calculated by scanning all hits,
-    /// not just first/last, since results may not be time-ordered.
-    /// Example: SELECT histogram(_timestamp), count(*) ... ORDER BY count DESC
-    pub is_histogram_non_ts_order: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema, Default)]
@@ -218,7 +212,6 @@ mod tests {
             ts_column: "timestamp".to_string(),
             histogram_interval: 100,
             is_descending: false,
-            is_histogram_non_ts_order: false,
         };
 
         assert_eq!(request.q_start_time, 1000);

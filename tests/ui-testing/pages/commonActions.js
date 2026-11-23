@@ -5,6 +5,7 @@ import { expect } from '@playwright/test';
 import { getAuthHeaders, getOrgIdentifier } from '../playwright-tests/utils/cloud-auth.js';
 import testLogger from '../playwright-tests/utils/test-logger.js';
 import { ingestBase } from '../playwright-tests/utils/ingest-url.js';
+import { gotoWithAlpha1Reauth } from '../playwright-tests/utils/reauth-alpha1.js';
 
 // Left-nav group flyouts.
 // Several former top-level menu items (pipeline, functions, enrichment tables,
@@ -98,6 +99,16 @@ export async function gotoStreamsViaNav(page) {
 }
 
 /**
+ * Select the alerts list's Total tile; the list opens on Firing, and flows that look for an alert they made need every row.
+ * @param {import('@playwright/test').Page} page
+ */
+export async function showAllAlertStates(page) {
+    const total = page.locator('[data-test="alert-summary-total"]').first();
+    await total.waitFor({ state: 'visible', timeout: 15000 });
+    await total.click();
+}
+
+/**
  * Click a left-nav link, re-clicking until the SPA route actually lands on `pathSuffix` (e.g. '/logs').
  * @param {import('@playwright/test').Page} page
  * @param {string} selector
@@ -120,17 +131,18 @@ export async function clickNavUntilRoute(page, selector, pathSuffix, attempts = 
  * @param {import('@playwright/test').Page} page
  * @param {string} mode
  */
-export async function selectLogsViewMode(page, mode, timeout = 20000) {
+// `force` skips the enabled check, so a test can try a mode the page should refuse.
+export async function selectLogsViewMode(page, mode, timeout = 20000, { force = false } = {}) {
     const toggle = page.locator(`[data-test="logs-${mode}-toggle"]`);
     const dropdownBtn = page.locator('[data-test="logs-view-mode-dropdown-btn"]');
     // SearchBar.vue swaps the toggle group for a dropdown while its measured toolbar width is narrow, which can be transient.
     await toggle.or(dropdownBtn).first().waitFor({ state: 'visible', timeout });
     if (await toggle.isVisible()) {
-        await toggle.click();
+        await toggle.click({ force });
         return;
     }
     await dropdownBtn.click();
-    await page.locator(`[data-test="logs-view-mode-${mode}-item"]`).click();
+    await page.locator(`[data-test="logs-view-mode-${mode}-item"]`).click({ force });
 }
 
 /** Opens the Metrics Explorer in Visualize mode, where the panel editor lives. */
@@ -148,10 +160,12 @@ export async function gotoMetricsVisualize(page) {
         // about:blank and friends have no query string — keep the fallback.
     }
 
-    await page.goto(
-        `${process.env.ZO_BASE_URL}/web/metrics?org_identifier=${orgIdentifier}&mode=visualize`
+    await gotoWithAlpha1Reauth(
+        page,
+        `${process.env.ZO_BASE_URL}/web/metrics?org_identifier=${orgIdentifier}&mode=visualize`,
+        page.locator('[data-test="metrics-explorer-visualize"]'),
+        { timeout: 30000 }
     );
-    await page.locator('[data-test="metrics-explorer-visualize"]').waitFor({ state: 'visible', timeout: 30000 });
 }
 
 // Common Locator exports
@@ -174,11 +188,34 @@ export class CommonActions {
         this.homeMenuItem = '[data-test="menu-link-\\/-item"]';
     }
 
+    // The same router.push an in-app link makes: a kept-alive page is re-activated, not reloaded.
+    async routerPush(path) {
+        await this.page.evaluate(
+            (to) => document.querySelector('#app').__vue_app__.config.globalProperties.$router.push(to),
+            path.replace(/^\/web/, ''),
+        );
+    }
+
+    /** Tags the current document so expectSameDocument() can tell a later reload apart. */
+    async markDocument() {
+        await this.page.evaluate(() => {
+            window.__e2eSameDocument = 'same-document';
+        });
+    }
+
+    async expectSameDocument() {
+        expect(
+            await this.page.evaluate(() => window.__e2eSameDocument),
+            'navigation must not reload the page',
+        ).toBe('same-document');
+    }
+
     async navigateToAlerts() {
         await this.page.locator(this.alertsMenuItem).click();
         await this.page.waitForTimeout(2000);
         // Check for alerts page loaded - use alert list page element
         await expect(this.page.locator('[data-test="alert-list-page"]')).toBeVisible();
+        await showAllAlertStates(this.page);
     }
 
     async navigateToSettings() {

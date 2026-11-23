@@ -8020,6 +8020,7 @@ dependencies = [
  "http 1.5.0",
  "http-auth-basic",
  "infra",
+ "ingester",
  "ingestion-common",
  "log",
  "o2_enterprise",
@@ -8037,6 +8038,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-tracing-opentelemetry",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -8064,6 +8066,7 @@ dependencies = [
  "http-body 1.1.0",
  "http-body-util",
  "infra",
+ "ingester",
  "ingestion-common",
  "jsonschema 0.38.1",
  "log",
@@ -8080,6 +8083,7 @@ dependencies = [
  "openobserve-synthetics",
  "openobserve-tls",
  "opentelemetry-proto",
+ "prost 0.14.4",
  "rand 0.10.2",
  "regex",
  "reqwest 0.13.4",
@@ -8114,11 +8118,13 @@ dependencies = [
  "config",
  "db",
  "flate2",
+ "futures",
  "hashbrown 0.17.1",
  "http-body-util",
  "infra",
  "ingestion-common",
  "log",
+ "md5",
  "o2_enterprise",
  "openobserve-api-common",
  "openobserve-core",
@@ -8184,6 +8190,7 @@ dependencies = [
  "search_service",
  "serde",
  "serde_json",
+ "sqlparser",
  "stream",
  "svix-ksuid",
  "time",
@@ -8224,6 +8231,7 @@ dependencies = [
  "serde_json",
  "stream",
  "tokio",
+ "tower",
  "tracing",
  "transform",
  "url",
@@ -9997,9 +10005,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-udp"
-version = "0.5.15"
+version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35a133f956daabe89a61a685c2649f13d82d5aa4bd5d12d1277e1072a21c0694"
+checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -12972,9 +12980,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.53.1"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "bytes",
  "libc",
