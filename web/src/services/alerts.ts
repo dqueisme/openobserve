@@ -41,7 +41,9 @@ const inFolder = (folder?: string) => (folder ? { params: { folder } } : {});
 
 // A cancel at a stale version is a 409 `version_changed` that ends nothing.
 const atVersion = (folder?: string, version?: number) =>
-  version === undefined ? inFolder(folder) : { params: { ...(folder ? { folder } : {}), version } };
+  version === undefined
+    ? inFolder(folder)
+    : { params: { folder: folder ?? "", version } };
 
 const ALERT_ACTION_CODES = new Set<string>([
   "ack_refused",

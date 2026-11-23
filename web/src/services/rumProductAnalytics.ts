@@ -46,6 +46,7 @@ const funnels = (org: string, id?: string) =>
   `${base(org)}/funnels${id ? `/${encodeURIComponent(id)}` : ""}`;
 // An app name is free text up to 256 characters and may hold "/", so it never goes in the path.
 const inApp = (app: string) => ({ params: { app } });
+const inAppForce = (app: string, force: boolean) => ({ params: { app, force } });
 const funnelSteps = (body: SavedFunnelBody) => (Array.isArray(body.def.s) ? body.def.s.length : 0);
 
 const rumProductAnalytics = {
@@ -77,7 +78,7 @@ const rumProductAnalytics = {
       }),
   deleteEvent: (org: string, app: string, id: string, force = false): Promise<AxiosResponse> =>
     http()
-      .delete(events(org, id), force ? { params: { app, force: true } } : inApp(app))
+      .delete(events(org, id), force ? inAppForce(app, true) : inApp(app))
       .then((res) => {
         analytics.track("rum_named_event_deleted", { force });
         return res;

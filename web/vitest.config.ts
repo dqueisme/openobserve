@@ -56,6 +56,11 @@ export default mergeConfig(
       include: ["src/**/*.spec.{ts,js,vue}"],
       root: fileURLToPath(new URL('.', import.meta.url)),
       setupFiles: ['src/test/unit/helpers/setupTests.ts'],
+      // Benchmark configuration
+      benchmark: {
+        include: ['**/*.bench.{ts,js}'],
+        enabled: true,
+      },
       // The suite must not depend on WHERE it runs.
       //
       // Much of what we format is local-time by design — a "last triggered at"

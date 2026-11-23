@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+# Minimal runtime image - copy pre-built artifacts only
+# Platform: Linux x86_64 (glibc 2.43) - matches local WSL2 Ubuntu
+
+FROM debian:trixie-slim AS runtime
+
+# Install only ca-certificates (required for TLS)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    update-ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# Create non-root user and data dirs
+RUN useradd -r -u 65532 -s /sbin/nologin appuser && \
+    mkdir -p /data/db /web/dist && \
+    chown -R appuser:appuser /data /web/dist
+
+# Copy pre-built binary (built locally with: cargo build --release)
+COPY --chmod=755 target/release/openobserve /openobserve
+
+# Copy pre-built web assets (built locally with: npm run build)
+COPY --chmod=755 web/dist /web/dist
+
+# Runtime config
+ENV ZO_DATA_DIR=/data \
+    ZO_DATA_DB_DIR=/data/db \
+    ZO_LOCAL_MODE=true \
+    RUST_LOG=info
+
+EXPOSE 5080
+
+USER appuser
+
+# Opsional: Pastikan endpoint health OpenObserve sesuai dengan versi yang digunakan
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/openobserve", "--version"] || exit 1
+    
+# Initialize data directory at runtime, then start server
+ENTRYPOINT ["/bin/sh", "-c", "/openobserve init-dir -p /data/ && exec /openobserve"]
