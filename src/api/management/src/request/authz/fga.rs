@@ -899,7 +899,7 @@ pub async fn get_groups_for_user(Path(_path): Path<(String, String)>) -> Respons
     request_body(content = inline(UserGroup), description = "UserGroup", content_type = "application/json"),
     responses(
         (status = 200, description = "Success", content_type = "application/json", body = MetaHttpResponse),
-        (status = 400, description = "Invalid group name or user id", content_type = "application/json", body = ()),
+        (status = 400, description = "Invalid group name, user id or role name", content_type = "application/json", body = ()),
         (status = 500, description = "Failure", content_type = "application/json", body = ()),
     ),
     extensions(
@@ -926,8 +926,16 @@ pub async fn create_group(
     {
         return MetaHttpResponse::bad_request("Invalid user id in group users");
     }
+    let roles = user_grp.roles.unwrap_or_default();
+    if !roles
+        .iter()
+        .all(|role| o2_openfga::authorizer::org_scoped_object("role", &org_id, role).is_some())
+    {
+        return MetaHttpResponse::bad_request("Invalid role name in group roles");
+    }
 
-    match o2_openfga::authorizer::groups::create_group(&org_id, &user_grp.name, users).await {
+    match o2_openfga::authorizer::groups::create_group(&org_id, &user_grp.name, users, roles).await
+    {
         Ok(_) => MetaHttpResponse::ok("Group created successfully"),
         Err(e) => failure_response(&e, "Failed to create group"),
     }
@@ -1235,7 +1243,7 @@ pub async fn get_group_details(Path(_path): Path<(String, String)>) -> Response 
     tag = "Resources",
     operation_id = "GetResources",
     summary = "Get available resources",
-    description = "Retrieves a list of all available resource types that can be used in role and permission assignments. Shows the resource hierarchy and available permission levels for fine-grained access control. Requires enterprise features to be enabled.",
+    description = "Retrieves a list of all available resource types that can be used in role and permission assignments. Shows the resource hierarchy and available permission levels for fine-grained access control. Items carry `group` (e.g. `assistant`, `llm_observability`) and a one-sentence `description` when the resource has them. Requires enterprise features to be enabled.",
     security(
         ("Authorization"= [])
     ),
@@ -2084,22 +2092,24 @@ mod tests {
     #[tokio::test]
     async fn create_group_rejects_invalid_input_with_400() {
         init_ofga_test();
-        for (name, user) in [
-            ("test_group", "*"),
-            ("test_group", "a#b"),
-            ("test_group", ""),
-            ("", "user1"),
+        for (name, user, role) in [
+            ("test_group", "*", "role1"),
+            ("test_group", "a#b", "role1"),
+            ("test_group", "", "role1"),
+            ("", "user1", "role1"),
+            ("test_group", "user1", "a#b"),
+            ("test_group", "user1", ""),
         ] {
             let group = UserGroup {
                 name: name.to_string(),
                 users: Some(HashSet::from([user.to_string()])),
-                roles: None,
+                roles: Some(HashSet::from([role.to_string()])),
             };
             let resp = create_group(Path("test_org".to_string()), Json(group)).await;
             assert_eq!(
                 extract_status_code(&resp),
                 StatusCode::BAD_REQUEST,
-                "{name:?} {user:?}"
+                "{name:?} {user:?} {role:?}"
             );
         }
     }
@@ -2331,6 +2341,39 @@ mod tests {
         assert_eq!(request.remove_users, Some(remove_users));
         assert!(request.add_roles.is_none());
         assert!(request.remove_roles.is_none());
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn resources_carry_their_iam_group_and_description() {
+        let resp = get_resources(Path("default".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let resources: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        let by_key = |key: &str| {
+            resources
+                .iter()
+                .find(|r| r["key"] == key)
+                .unwrap_or_else(|| panic!("{key} missing"))
+                .clone()
+        };
+        let ai = by_key("ai");
+        assert_eq!(ai["display_name"], "O2 Assistant");
+        assert_eq!(ai["group"], "assistant");
+        assert!(ai["description"].as_str().is_some_and(|d| !d.is_empty()));
+        for (key, label) in [
+            ("ai_toolsets", "Toolsets"),
+            ("ai_chat_share", "Chat sharing"),
+            ("mcp", "MCP access"),
+        ] {
+            assert_eq!(by_key(key)["display_name"], label);
+            assert_eq!(by_key(key)["group"], "assistant");
+        }
+        assert_eq!(by_key("dataset")["group"], "llm_observability");
+        // A resource without a group keeps today's shape.
+        assert!(by_key("stream").get("group").is_none());
     }
 
     #[cfg(feature = "enterprise")]

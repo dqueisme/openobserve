@@ -503,6 +503,20 @@ pub static USAGE_ENQUEUE_FAILURES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("Metric created")
 });
 
+/// Audit rows dropped because the remote reporting retry buffer was full.
+pub static AUDIT_REQUEUE_DROPPED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "audit_requeue_dropped_total",
+            "Audit rows dropped because the remote reporting retry buffer was full.".to_owned()
+                + HELP_SUFFIX,
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
 /// Trial-quota pool movements dropped before reaching the database — SPEC
 /// §9B.1 row 9, alerted on by **A5**, and the direct signal for §11 **F8**.
 ///
@@ -974,6 +988,19 @@ pub static QUERY_PARQUET_METADATA_CACHE_MISS_TOTAL: Lazy<IntCounterVec> = Lazy::
         Opts::new(
             "query_parquet_metadata_cache_miss_total",
             "Querier parquet metadata cache misses.".to_owned() + HELP_SUFFIX,
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static QUERY_PARQUET_METADATA_CACHE_REREAD_MISS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_parquet_metadata_cache_reread_miss_total",
+            "Querier parquet metadata cache misses on keys this cache evicted earlier.".to_owned()
+                + HELP_SUFFIX,
         )
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
@@ -1870,6 +1897,19 @@ pub static TANTIVY_RESULT_CACHE_HITS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("Metric created")
 });
 
+pub static TANTIVY_RESULT_CACHE_REREAD_MISS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "tantivy_result_cache_reread_miss_total",
+            "Total number of misses of tantivy result cache on keys it evicted earlier",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
 pub static QUERY_AGGREGATION_CACHE_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
         Opts::new(
@@ -1957,6 +1997,19 @@ pub static BYTES_CACHE_MISS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
         Opts::new(
             "bytes_cache_miss_total",
             "Total number of misses of a bytes cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["tag"],
+    )
+    .expect("Metric created")
+});
+
+pub static BYTES_CACHE_REREAD_MISS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "bytes_cache_reread_miss_total",
+            "Total number of misses of a bytes cache on keys it evicted earlier",
         )
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
@@ -2303,6 +2356,33 @@ pub static LICENSE_USAGE_LAST_REPORTING_SUCCESS: Lazy<IntGauge> = Lazy::new(|| {
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
         )
+    .expect("Metric created")
+});
+
+// Memory budget metrics, one series per memory consumer
+pub static MEMORY_BUDGET_LIMIT_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "memory_budget_limit_bytes",
+            "Bytes a memory consumer counts toward the node memory budget: one pool per query, or every merge pool on a compactor-only node; 0 when it is off on this node",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["consumer"],
+    )
+    .expect("Metric created")
+});
+
+pub static MEMORY_BUDGET_USED_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "memory_budget_used_bytes",
+            "Bytes a memory consumer holds now, all of its live pools together",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["consumer"],
+    )
     .expect("Metric created")
 });
 
@@ -3311,6 +3391,9 @@ pub(crate) fn register(registry: &Registry) {
         .register(Box::new(USAGE_ENQUEUE_FAILURES_TOTAL.clone()))
         .expect("Metric registered");
     registry
+        .register(Box::new(AUDIT_REQUEUE_DROPPED_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
         .register(Box::new(TRIAL_QUOTA_FLUSH_DROPS_TOTAL.clone()))
         .expect("Metric registered");
     registry
@@ -3414,6 +3497,11 @@ pub(crate) fn register(registry: &Registry) {
         .expect("Metric registered");
     registry
         .register(Box::new(QUERY_PARQUET_METADATA_CACHE_MISS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(
+            QUERY_PARQUET_METADATA_CACHE_REREAD_MISS_TOTAL.clone(),
+        ))
         .expect("Metric registered");
     registry
         .register(Box::new(QUERY_PARQUET_METADATA_CACHE_GC_COUNT.clone()))
@@ -3661,6 +3749,9 @@ pub(crate) fn register(registry: &Registry) {
     registry
         .register(Box::new(TANTIVY_RESULT_CACHE_HITS_TOTAL.clone()))
         .expect("Metric registered");
+    registry
+        .register(Box::new(TANTIVY_RESULT_CACHE_REREAD_MISS_TOTAL.clone()))
+        .expect("Metric registered");
 
     // metrics for generic bytes cache
     registry
@@ -3680,6 +3771,9 @@ pub(crate) fn register(registry: &Registry) {
         .expect("Metric registered");
     registry
         .register(Box::new(BYTES_CACHE_MISS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(BYTES_CACHE_REREAD_MISS_TOTAL.clone()))
         .expect("Metric registered");
 
     // tokio runtime metrics
@@ -3770,6 +3864,12 @@ pub(crate) fn register(registry: &Registry) {
         .expect("Metric registered");
     registry
         .register(Box::new(LICENSE_USAGE_LAST_REPORTING_SUCCESS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(MEMORY_BUDGET_LIMIT_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(MEMORY_BUDGET_USED_BYTES.clone()))
         .expect("Metric registered");
     // queue backend metrics
     registry
@@ -3884,6 +3984,7 @@ mod tests {
         let _ = SYNTHETICS_STEP_ZERO_FALLBACK_TOTAL.clone();
         let _ = SYNTHETICS_COMPOSITION_GUARD_FAILURES_TOTAL.clone();
         let _ = USAGE_ENQUEUE_FAILURES_TOTAL.clone();
+        let _ = AUDIT_REQUEUE_DROPPED_TOTAL.clone();
         let _ = TRIAL_QUOTA_FLUSH_DROPS_TOTAL.clone();
         let _ = METERING_OFFSET_AGE_SECONDS.clone();
         let _ = METERING_BILLING_ROWS.clone();
@@ -3996,6 +4097,7 @@ mod tests {
         let _ = QUERY_PARQUET_METADATA_CACHE_USED_BYTES.clone();
         let _ = QUERY_PARQUET_METADATA_CACHE_HITS_TOTAL.clone();
         let _ = QUERY_PARQUET_METADATA_CACHE_MISS_TOTAL.clone();
+        let _ = QUERY_PARQUET_METADATA_CACHE_REREAD_MISS_TOTAL.clone();
         let _ = QUERY_PARQUET_METADATA_CACHE_GC_COUNT.clone();
         let _ = QUERY_PARQUET_METADATA_CACHE_GC_TIME.clone();
         let _ = QUERY_DISK_CACHE_HIT_COUNT.clone();
@@ -4099,12 +4201,14 @@ mod tests {
         let _ = TANTIVY_RESULT_CACHE_GC_TOTAL.clone();
         let _ = TANTIVY_RESULT_CACHE_REQUESTS_TOTAL.clone();
         let _ = TANTIVY_RESULT_CACHE_HITS_TOTAL.clone();
+        let _ = TANTIVY_RESULT_CACHE_REREAD_MISS_TOTAL.clone();
         let _ = BYTES_CACHE_MEMORY_SIZE.clone();
         let _ = BYTES_CACHE_ENTRY_COUNT.clone();
         let _ = BYTES_CACHE_GC_TIME.clone();
         let _ = BYTES_CACHE_GC_COUNT.clone();
         let _ = BYTES_CACHE_HITS_TOTAL.clone();
         let _ = BYTES_CACHE_MISS_TOTAL.clone();
+        let _ = BYTES_CACHE_REREAD_MISS_TOTAL.clone();
         let _ = TOKIO_RUNTIME_TASKS.clone();
         let _ = TOKIO_RUNTIME_TASKS_TOTAL.clone();
         let _ = TOKIO_RUNTIME_WORKER_METRICS.clone();
