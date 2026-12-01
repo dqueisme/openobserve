@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { reactive } from "vue";
+import { getUUID } from "@/utils/uuid";
 
 import type { Sid } from "./assistantStore.types";
 
@@ -103,11 +104,15 @@ export function assistantClientId(): string {
   try {
     const stored = sessionStorage.getItem(CLIENT_ID_KEY);
     if (stored) return stored;
-    const id = crypto.randomUUID();
+    const id = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : getUUID();
     sessionStorage.setItem(CLIENT_ID_KEY, id);
     return id;
   } catch {
-    memoryClientId ??= crypto.randomUUID();
+    memoryClientId ??= typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : getUUID();
     return memoryClientId;
   }
 }

@@ -33,10 +33,11 @@ import { setDeployTimeZone } from "@/utils/deployTimeZone";
 
 const pos = window.location.pathname.indexOf("/web/");
 
-const API_ENDPOINT = import.meta.env.VITE_OPENOBSERVE_ENDPOINT
-  ? import.meta.env.VITE_OPENOBSERVE_ENDPOINT.endsWith("/")
-    ? import.meta.env.VITE_OPENOBSERVE_ENDPOINT.slice(0, -1)
-    : import.meta.env.VITE_OPENOBSERVE_ENDPOINT
+const rawEndpoint = (import.meta.env.VITE_OPENOBSERVE_ENDPOINT || "").trim();
+const API_ENDPOINT = rawEndpoint
+  ? rawEndpoint.endsWith("/")
+    ? rawEndpoint.slice(0, -1)
+    : rawEndpoint
   : window.location.origin == "http://localhost:8081"
     ? "/"
     : pos > -1
