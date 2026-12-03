@@ -59,8 +59,9 @@ tokio-console = ["dep:console-subscriber"]
 [profile.release]
 debug = false
 strip = true
-codegen-units = 1
-incremental = false
+codegen-units = 16
+lto = "thin"
+opt-level = 1
 
 [profile.release-ci]
 inherits = "release"

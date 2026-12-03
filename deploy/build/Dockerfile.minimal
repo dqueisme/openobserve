@@ -15,8 +15,8 @@ RUN useradd -r -u 65532 -s /sbin/nologin appuser && \
     mkdir -p /data/db /web/dist && \
     chown -R appuser:appuser /data /web/dist
 
-# Copy pre-built binary (built locally with: cargo build --profile release-ci --bin openobserve)
-COPY --chmod=755 target/release-ci/openobserve /openobserve
+# Copy pre-built binary (built locally with: cargo build --release)
+COPY --chmod=755 target/release/openobserve /openobserve
 
 # Copy pre-built web assets (built locally with: npm run build)
 COPY --chmod=755 web/dist /web/dist
